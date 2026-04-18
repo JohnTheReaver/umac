@@ -27,12 +27,13 @@
 extern void umac_disc_ejected(void);
 
 // B2 decls:
-static int16_t SonyOpen(uint32_t pb, uint32_t dce, uint32_t status);
+static int16_t SonyOpen(uint32_t pb, uint32_t dce, uint32_t status, int drnum);
 static int16_t SonyPrime(uint32_t pb, uint32_t dce);
 static int16_t SonyControl(uint32_t pb, uint32_t dce);
 static int16_t SonyStatus(uint32_t pb, uint32_t dce);
 
 static void    SonyInit(disc_descr_t discs[DISC_NUM_DRIVES]);
+static uint32_t pv_op5_accrun_next(void);
 
 void    disc_init(disc_descr_t discs[DISC_NUM_DRIVES])
 {
@@ -50,9 +51,16 @@ int     disc_pv_hook(uint8_t opcode)
         uint32_t d0 = 0;
 
         switch(opcode) {
-        case 0: // Open
-                DDBG("[Disc: OPEN]\n");
-                d0 = SonyOpen(ADR24(a0), ADR24(a1), ADR24(a2));
+        case 0: // Open drive 0
+                DDBG("[Disc: OPEN 0]\n");
+                d0 = SonyOpen(ADR24(a0), ADR24(a1), ADR24(a2), 0);
+                break;
+        case 4: // Open drive 1 (second AddDrive from sonydrv.S)
+                DDBG("[Disc: OPEN 1]\n");
+                d0 = SonyOpen(ADR24(a0), ADR24(a1), ADR24(a2), 1);
+                break;
+        case 5: // accRun: return Mac drive number needing PostEvent, or 0 if none
+                d0 = pv_op5_accrun_next();
                 break;
         case 1: // Prime
                 DDBG("[Disc: PRIME]\n");
@@ -143,6 +151,19 @@ typedef struct sony_drive_info {
 // List of drives handled by this driver
 static sony_drinfo_t drives[DISC_NUM_DRIVES];
 
+/* Return the Mac drive number of the next drive awaiting a PostEvent mount,
+ * clearing its to_be_mounted flag.  Returns 0 when none remain. */
+static uint32_t pv_op5_accrun_next(void)
+{
+        for (int i = 0; i < DISC_NUM_DRIVES; i++) {
+                if (drives[i].to_be_mounted) {
+                        drives[i].to_be_mounted = 0;
+                        return drives[i].num;
+                }
+        }
+        return 0;
+}
+
 /*
  *  Get reference to drive info or drives.end() if not found
  */
@@ -162,15 +183,16 @@ static sony_drinfo_t *get_drive_info(int num)
 
 void SonyInit(disc_descr_t discs[DISC_NUM_DRIVES])
 {
-        drives[0].num = 0;
-        drives[0].to_be_mounted = 1;
-        drives[0].read_only = discs[0].read_only;
-        drives[0].data = discs[0].base;
-        drives[0].size = discs[0].size;
-        drives[0].op_ctx = discs[0].op_ctx;
-        drives[0].op_read = discs[0].op_read;
-        drives[0].op_write = discs[0].op_write;
-        // FIXME: Disc 2
+        for (int i = 0; i < DISC_NUM_DRIVES; i++) {
+                drives[i].num = 0;
+                drives[i].to_be_mounted = 0;
+                drives[i].read_only = discs[i].read_only;
+                drives[i].data = discs[i].base;
+                drives[i].size = discs[i].size;
+                drives[i].op_ctx = discs[i].op_ctx;
+                drives[i].op_read = discs[i].op_read;
+                drives[i].op_write = discs[i].op_write;
+        }
 }
 
 /*
@@ -212,57 +234,52 @@ const int SonyRefNum = -5;                              // RefNum of driver
 /*
  *  Driver Open() routine
  */
-int16_t SonyOpen(uint32_t pb, uint32_t dce, uint32_t status)
+int16_t SonyOpen(uint32_t pb, uint32_t dce, uint32_t status, int drnum)
 {
-	DDBG("SonyOpen\n");
+        DDBG("SonyOpen(drive=%d)\n", drnum);
 
-	// Set up DCE
-	WriteMacInt32(dce + dCtlPosition, 0);
-	WriteMacInt16(dce + dCtlQHdr + qFlags, (ReadMacInt16(dce + dCtlQHdr + qFlags) & 0xff00) | 3);	// Version number, must be >=3 or System 8 will replace us
-
-	// Set up fake SonyVars
-	WriteMacInt32(0x134, 0xdeadbeef);
-
-	// Clear DskErr
-	set_dsk_err(0);
-
-	// Install drives
-        //for (int drnum = 0; drnum < NUM_DRIVES; drnum++) {
-        const int drnum = 0;
         sony_drinfo_t *info = &drives[drnum];
 
-        info->num = FindFreeDriveNumber(1); // ? 1 for internal, 2 for external
+        /* If no disc image for this drive, tell the 68K code to skip AddDrive */
+        if (info->size == 0 && info->data == NULL) {
+                DDBG(" no image for drive %d — skipping\n", drnum);
+                return -1;
+        }
+
+        /* Set up DCE (harmless to repeat for drive 1) */
+        WriteMacInt32(dce + dCtlPosition, 0);
+        /* Version number, must be >=3 or System 8 will replace us */
+        WriteMacInt16(dce + dCtlQHdr + qFlags, (ReadMacInt16(dce + dCtlQHdr + qFlags) & 0xff00) | 3);
+
+        /* Set up fake SonyVars */
+        WriteMacInt32(0x134, 0xdeadbeef);
+
+        /* Clear DskErr */
+        set_dsk_err(0);
+
+        /* drive 0 = internal (queue num 1), drive 1 = external (queue num 2) */
+        info->num = FindFreeDriveNumber(drnum == 0 ? 1 : 2);
         info->to_be_mounted = 0;
 
-        // Original code allocated drive status record here (invoked
-        // trap to NewPtrSysClear), but our driver does this instead
-        // (it's passed in via status parameter), to avoid having to
-        // implement invocation of 68K traps/upcalls from sim env.
+        /* Status record allocated by sonydrv.S via NewPtrSysClear, passed in a2 */
         info->status = status;
         DDBG(" DrvSts at %08x\n", info->status);
 
-        // Set up drive status
-        // ME: do 800K, double sided (see IM)
+        /* Set up drive status — 800K double-sided GCR */
         WriteMacInt16(info->status + dsQType, sony);
         WriteMacInt8(info->status + dsInstalled, 1);
-        WriteMacInt8(info->status + dsSides, 0xff); // 2 sides
-        WriteMacInt8(info->status + dsTwoSideFmt, 0xff); //
-        //WriteMacInt8(info->status + dsNewIntf, 0xff);
-        WriteMacInt8(info->status + dsMFMDrive, 0);	// 0 = 400/800K GCR drive)
+        WriteMacInt8(info->status + dsSides, 0xff);
+        WriteMacInt8(info->status + dsTwoSideFmt, 0xff);
+        WriteMacInt8(info->status + dsMFMDrive, 0);
         WriteMacInt8(info->status + dsMFMDisk, 0);
-        //WriteMacInt8(info->status + dsTwoMegFmt, 0xff);	// 1.44MB (0 = 720K)
 
-        // If disk in drive...
-        WriteMacInt8(info->status + dsDiskInPlace, 1);	// Inserted removable disk
+        /* Disc is present */
+        WriteMacInt8(info->status + dsDiskInPlace, 1);
         WriteMacInt8(info->status + dsWriteProt, info->read_only ? 0xff : 0);
         DDBG(" disk inserted, flagging for mount\n");
         info->to_be_mounted = 1;
 
-        // Original code ddded drive to drive queue here (invoked trap
-        // to AddDrive), but our driver does this after this PV call returns.
-        // FIXME: In future return a bitmap of drives to add.
         (void)pb;
-
         return noErr;
 }
 

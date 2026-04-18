@@ -36,6 +36,14 @@ void    umac_opt_disassemble(int enable);
 void    umac_mouse(int deltax, int deltay, int button);
 void    umac_kbd_event(uint8_t scancode, int down);
 
+/* Set a callback invoked when the Mac's active sound buffer changes.
+ * buf   : pointer into Mac RAM at the start of the 370-byte sound buffer
+ *         (NULL when called only to update the mute state)
+ * vol   : sound volume 0–7 from VIA Port A bits [2:0]
+ * enabled : 1 = sound on, 0 = muted (sndres bit)
+ */
+void    umac_set_sound_cb(void (*cb)(const uint8_t *buf, uint8_t vol, int enabled));
+
 static inline void      umac_vsync_event(void)
 {
         via_caX_event(2);
@@ -45,6 +53,12 @@ static inline void      umac_1hz_event(void)
 {
         via_caX_event(1);
 }
+
+/* Return the current VIA Port A output value:
+ *   bit 3 = snd.pg2  (0 → SoundBuf2, 1 → SoundBuf1)
+ *   bits [2:0] = sound volume (0–7)
+ */
+uint8_t umac_get_via_ra(void);
 
 /* Return the offset into RAM of the current display buffer */
 static inline unsigned int      umac_get_fb_offset(void)
