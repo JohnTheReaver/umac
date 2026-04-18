@@ -77,6 +77,18 @@ static jmp_buf main_loop_jb;
 
 static int disassemble = 0;
 
+/* Sound output callback, set via umac_set_sound_cb().
+ * Called with the newly active 370-byte sound buffer pointer + current
+ * volume (0–7) when snd.pg2 flips, or with buf=NULL when sound is
+ * muted/unmuted via sndres.
+ */
+static void (*g_sound_buf_cb)(const uint8_t *buf, uint8_t vol, int enabled) = NULL;
+
+void umac_set_sound_cb(void (*cb)(const uint8_t *buf, uint8_t vol, int enabled))
+{
+        g_sound_buf_cb = cb;
+}
+
 #define UMAC_EXECLOOP_QUANTUM   5000
 
 static void    update_overlay_layout(void);
@@ -140,9 +152,14 @@ void exit_error(char* fmt, ...)
 
 ////////////////////////////////////////////////////////////////////////////////
 // VIA-related controls
+static uint8_t g_via_ra_val = 0;    /* mirrors VIA Port A output — snd.pg2, vol, etc. */
+
+uint8_t umac_get_via_ra(void) { return g_via_ra_val; }
+
 static void     via_ra_changed(uint8_t val)
 {
         static uint8_t oldval = 0x10;
+        g_via_ra_val = val;
         // 7 = scc w/req,a,b (in, indicates RX pending, w/o IRQ)
         // 6 = vid.pg2 (screen buffer select)
         // 5 = hd.sel (SEL line, select head)
@@ -155,17 +172,46 @@ static void     via_ra_changed(uint8_t val)
                 update_overlay_layout();
         }
 
+        /* Sound buffer page flip: when snd.pg2 (bit 3) changes, the Mac has
+         * finished writing the OTHER buffer; switch to play the newly completed one.
+         * pg2=0 -> SoundBuf2 at RAM_SIZE-0x0300 = 0x1FD00
+         * pg2=1 -> SoundBuf1 at RAM_SIZE-0x018E = 0x1FE72
+         * Both buffers sit within the 0x380-byte reserved region [0x1FC80-0x1FFFF],
+         * above the screen buffer which ends at 0x1FC7F.
+         */
+        if (((oldval ^ val) & 0x08) && g_sound_buf_cb) {
+                uint8_t vol = val & 0x07;
+                unsigned int offset = (val & 0x08) ? (RAM_SIZE - 0x018E)
+                                                   : (RAM_SIZE - 0x0300);
+#ifndef SOUND_ADDR_VERIFIED
+                /* One-shot diagnostic: confirm bytes look like audio (~0x80 = silence).
+                 * Remove (or define SOUND_ADDR_VERIFIED) once confirmed on hardware. */
+                {
+                        static int printed = 0;
+                        if (!printed) {
+                                printed = 1;
+                                const uint8_t *b = (const uint8_t *)_ram_base + offset;
+                                printf("snd: pg2=%d off=0x%x bytes=[%02x %02x %02x %02x]\n",
+                                       !!(val & 0x08), offset, b[0], b[1], b[2], b[3]);
+                        }
+                }
+#endif
+                g_sound_buf_cb(_ram_base + offset, vol, 1);
+        }
+
         oldval = val;
 }
 
 static void     via_rb_changed(uint8_t val)
 {
-        // 7 = sndres (sound enable/disable)
+        // 7 = sndres (sound enable/disable): 0=enabled, 1=muted/reset
         // 6 = hblank
         // 5 = mouse8 (in, mouse Y2)
         // 4 = mouse4 (in, mouse X2)
         // 3 = mouse7 (in, 0 = button pressed)
         // [2:0] = RTC controls
+        if (g_sound_buf_cb)
+                g_sound_buf_cb(NULL, 0, !(val & 0x80));
         (void)val;
 }
 
